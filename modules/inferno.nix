@@ -15,6 +15,35 @@
   # upmixes stereo streams onto channels 3/4 as well.
   positions = channels: map (i: "AUX${toString i}") (lib.range 0 (channels - 1));
 
+  # One stereo sink per channel pair ("Dante 1/2", "Dante 3/4", ...) that
+  # feeds the matching two channels of inferno-out. They are plain loopbacks
+  # in the PipeWire config and never touch the Inferno device itself.
+  stereoOutput = pair: let
+    first = pair * 2;
+    label = "${toString (first + 1)}/${toString (first + 2)}";
+    id = "${toString (first + 1)}-${toString (first + 2)}";
+  in {
+    name = "libpipewire-module-loopback";
+    args = {
+      "node.description" = "Dante ${label}";
+      "audio.position" = ["FL" "FR"];
+      "capture.props" =
+        {
+          "node.name" = "inferno-out-${id}";
+          "media.class" = "Audio/Sink";
+        }
+        # the first pair becomes the default output
+        // lib.optionalAttrs (pair == 0) {"priority.session" = 3000;};
+      "playback.props" = {
+        "node.name" = "inferno-out-${id}.playback";
+        "audio.position" = ["AUX${toString first}" "AUX${toString (first + 1)}"];
+        "target.object" = "inferno-out";
+        "stream.dont-remix" = true;
+        "node.passive" = true;
+      };
+    };
+  };
+
   node = {
     factory,
     name,
@@ -126,6 +155,11 @@ in {
         spinning at 100 % CPU and can lock up the machine.
       '';
     };
+
+    stereoOutputs = mkEnableOption ''
+      stereo outputs "Dante 1/2", "Dante 3/4", ... (one per pair of transmit
+      channels) so apps can be sent to a specific pair. "Dante 1/2" becomes
+      the default output'';
 
     autostart = {
       enable = mkEnableOption ''
@@ -267,14 +301,20 @@ in {
     (lib.mkIf config.services.pipewire.enable {
       environment.systemPackages = [inferno-start inferno-stop];
 
-      services.pipewire.extraConfig.pipewire."90-inferno"."context.properties" = {
-        "default.clock.rate" = cfg.sampleRate;
-        "default.clock.allowed-rates" = [cfg.sampleRate];
-        "default.clock.quantum" = cfg.quantum;
-        # force-quantum alone is not honoured; min = max is.
-        "default.clock.min-quantum" = cfg.quantum;
-        "default.clock.max-quantum" = cfg.quantum;
-      };
+      services.pipewire.extraConfig.pipewire."90-inferno" =
+        {
+          "context.properties" = {
+            "default.clock.rate" = cfg.sampleRate;
+            "default.clock.allowed-rates" = [cfg.sampleRate];
+            "default.clock.quantum" = cfg.quantum;
+            # force-quantum alone is not honoured; min = max is.
+            "default.clock.min-quantum" = cfg.quantum;
+            "default.clock.max-quantum" = cfg.quantum;
+          };
+        }
+        // lib.optionalAttrs cfg.stereoOutputs {
+          "context.modules" = map stereoOutput (lib.range 0 (cfg.txChannels / 2 - 1));
+        };
 
       systemd.user.services = {
         pipewire.serviceConfig.SystemCallFilter = lib.mkForce "@default @aio @io-event @network @process @file-system @basic-io @signal @timer @clock";
