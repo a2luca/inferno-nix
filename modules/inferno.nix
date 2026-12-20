@@ -5,59 +5,155 @@
   ...
 }: let
   cfg = config.services.inferno;
+
+  # Named ALSA PCM carrying the device settings. PipeWire truncates
+  # api.alsa.path to 63 characters, which cuts off an inline
+  # "inferno:NAME=...,BIND_IP=..." string, so nodes refer to this name.
+  pcmName = "inferno_device";
+
+  # Neutral channel labels: with surround labels (FL FR RL RR) PipeWire
+  # upmixes stereo streams onto channels 3/4 as well.
+  positions = channels: map (i: "AUX${toString i}") (lib.range 0 (channels - 1));
+
+  node = {
+    factory,
+    name,
+    description,
+    mediaClass,
+    channels,
+  }: ''
+    {
+      object.linger=1
+      factory.name=${factory}
+      node.name=${name}
+      node.description="${description}"
+      media.class=${mediaClass}
+      api.alsa.path=${pcmName}
+      audio.channels=${toString channels}
+      audio.position=[${lib.concatStringsSep " " (positions channels)}]
+      session.suspend-timeout-seconds=0
+      node.pause-on-idle=false
+      node.suspend-on-idle=false
+      node.always-process=true
+      api.alsa.headroom=128
+      api.alsa.pcm.card=999
+    }'';
+
+  inferno-start = pkgs.writeShellApplication {
+    name = "inferno-start";
+    runtimeInputs = [config.services.pipewire.package pkgs.coreutils pkgs.gnugrep pkgs.iproute2];
+    text = ''
+      if pw-cli ls Node | grep -q 'node.name = "inferno-out"'; then
+        echo "Inferno nodes already exist."
+        exit 0
+      fi
+      # Inferno panics, taking the whole PipeWire process down, when the
+      # interface has no IPv4 address yet (e.g. right after boot).
+      until ip -4 -o addr show dev ${lib.escapeShellArg cfg.interface} | grep -q inet; do
+        sleep 1
+      done
+      # pw-cli blocks until the node is active; the lingering node stays and
+      # PipeWire keeps retrying until statime has a PTP lock.
+      timeout 2 pw-cli create-node adapter '${node {
+        factory = "api.alsa.pcm.sink";
+        name = "inferno-out";
+        description = "Dante Out";
+        mediaClass = "Audio/Sink";
+        channels = cfg.txChannels;
+      }}' || true
+      timeout 2 pw-cli create-node adapter '${node {
+        factory = "api.alsa.pcm.source";
+        name = "inferno-in";
+        description = "Dante In";
+        mediaClass = "Audio/Source";
+        channels = cfg.rxChannels;
+      }}' || true
+      echo "Inferno nodes created. PipeWire activates them once the PTP clock is ready."
+    '';
+  };
+
+  inferno-stop = pkgs.writeShellApplication {
+    name = "inferno-stop";
+    runtimeInputs = [config.services.pipewire.package pkgs.gawk pkgs.findutils];
+    text = ''
+      pw-cli list-objects \
+        | awk '/id [0-9]+, type PipeWire:Interface:Node/{id=$2; sub(/,$/,"",id)} /node\.name = "inferno-(out|in)"/{print id}' \
+        | xargs -r -I{} pw-cli destroy {}
+    '';
+  };
 in {
-  options.services.inferno = {
-    enable = lib.mkEnableOption "Inferno AoIP Dante-compatible virtual soundcard";
+  options.services.inferno = with lib; {
+    enable = mkEnableOption "Inferno AoIP Dante-compatible virtual soundcard";
 
-    openFirewall = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
+    interface = mkOption {
+      type = types.nonEmptyStr;
+      example = "enp0s31f6";
+      description = "Network interface on the Dante network (PTP and audio).";
+    };
+
+    name = mkOption {
+      type = types.str;
+      default = config.networking.hostName;
+      defaultText = literalExpression "config.networking.hostName";
+      description = "Device name shown in Dante Controller.";
+    };
+
+    rxChannels = mkOption {
+      type = types.ints.positive;
+      default = 8;
+      description = "Number of Dante receive channels (Dante In).";
+    };
+
+    txChannels = mkOption {
+      type = types.ints.positive;
+      default = 8;
+      description = "Number of Dante transmit channels (Dante Out).";
+    };
+
+    sampleRate = mkOption {
+      type = types.enum [44100 48000 88200 96000];
+      default = 48000;
+      description = "Sample rate PipeWire is pinned to.";
+    };
+
+    quantum = mkOption {
+      type = types.ints.positive;
+      default = 256;
       description = ''
-        Open Dante/Inferno discovery and PTP ports in the NixOS firewall.
-
-        WARNING: This is insufficient for audio to flow. Inferno binds its
-        audio RX socket to port 0 (OS-assigned ephemeral), so transmitters
-        send audio to an unpredictable port that cannot be statically opened.
-        The RELATED/ESTABLISHED rule does not help because inbound audio is a
-        new UDP flow initiated by the transmitter.  To use Dante audio you must
-        either set <option>networking.firewall.enable</option> to false, or
-        trust the Dante network interface via
-        <option>networking.firewall.trustedInterfaces</option>.
+        PipeWire buffer size in frames, pinned (min = max). Inferno cannot
+        survive a restart of its ALSA device, which PipeWire performs whenever
+        a stream changes the graph's quantum or rate; that leaves PipeWire
+        spinning at 100 % CPU and can lock up the machine.
       '';
     };
 
-    interface = lib.mkOption {
-      type = lib.types.nonEmptyStr;
-      example = "enp0s31f6";
-      description = "Network interface for Statime PTP clock synchronisation.";
+    autostart = {
+      enable = mkEnableOption ''
+        creating the Dante Out/In nodes when the given user's PipeWire starts.
+        Without it, run inferno-start / inferno-stop manually'';
+
+      user = mkOption {
+        type = types.str;
+        description = "User whose PipeWire session hosts Inferno (only one Inferno per host).";
+      };
     };
 
-    rxChannels = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 8;
-      description = "Number of Dante receive (capture) channels.";
+    openFirewall = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Open the Dante, PTP and mDNS ports, and the ephemeral UDP range
+        Inferno receives audio on (its RX sockets bind to port 0).
+      '';
     };
 
-    txChannels = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 8;
-      description = "Number of Dante transmit (playback) channels.";
-    };
+    package = mkPackageOption pkgs "inferno" {};
 
-    package = lib.mkPackageOption pkgs "inferno" {};
-
-    statimedPackage = lib.mkPackageOption pkgs "statime-inferno" {};
+    statimedPackage = mkPackageOption pkgs "statime-inferno" {};
   };
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
-      assertions = [
-        {
-          assertion = cfg.interface != "";
-          message = "services.inferno.interface must be set to a network interface name.";
-        }
-      ];
-
       environment = {
         systemPackages = [cfg.package];
         etc = {
@@ -110,6 +206,18 @@ in {
                 description "Inferno AoIP Dante virtual soundcard"
               }
             }
+
+            pcm.${pcmName} {
+              type inferno
+              NAME "${cfg.name}"
+              RX_CHANNELS "${toString cfg.rxChannels}"
+              TX_CHANNELS "${toString cfg.txChannels}"
+              BIND_IP "${cfg.interface}"
+              hint {
+                show on
+                description "Inferno ${cfg.name} (${cfg.interface})"
+              }
+            }
           '';
         };
       };
@@ -124,69 +232,68 @@ in {
           ExecStart = "${cfg.statimedPackage}/bin/statime -c /etc/statime-inferno/inferno-ptpv1.toml";
           Restart = "on-failure";
           RestartSec = 5;
-          AmbientCapabilities = ["CAP_NET_RAW" "CAP_NET_BIND_SERVICE" "CAP_SYS_TIME"];
+          # CAP_NET_ADMIN: hardware-clock = "auto" enables hardware
+          # timestamping on NICs with a PTP clock (e.g. Intel I219); without it
+          # statime panics with "Could not open event socket".
+          AmbientCapabilities = ["CAP_NET_RAW" "CAP_NET_BIND_SERVICE" "CAP_SYS_TIME" "CAP_NET_ADMIN"];
           # CAP_DAC_OVERRIDE is required so root can write to usrvclock client
           # sockets owned by the PipeWire user (srwxr-xr-x, others have no write).
           # Without it, sendto() to /tmp/usrvclock-client.PID.N returns EACCES
           # and clock overlays never reach PipeWire.
-          CapabilityBoundingSet = ["CAP_NET_RAW" "CAP_NET_BIND_SERVICE" "CAP_SYS_TIME" "CAP_DAC_OVERRIDE"];
+          CapabilityBoundingSet = ["CAP_NET_RAW" "CAP_NET_BIND_SERVICE" "CAP_SYS_TIME" "CAP_DAC_OVERRIDE" "CAP_NET_ADMIN"];
         };
       };
 
-      networking.firewall.allowedUDPPorts = lib.optionals cfg.openFirewall [
-        4455
-        8700
-        4400
-        8800 # Dante/Inferno discovery and media
-        319
-        320 # PTP event and general messages (IEEE 1588)
-      ];
+      networking.firewall = lib.mkIf cfg.openFirewall {
+        allowedUDPPorts = [
+          4455
+          8700
+          4400
+          8800 # Dante/Inferno discovery and control
+          319
+          320 # PTP event and general messages (IEEE 1588)
+          5353 # mDNS
+        ];
+        allowedUDPPortRanges = [
+          {
+            # audio RX sockets bind to port 0 (kernel-chosen ephemeral port)
+            from = 32768;
+            to = 60999;
+          }
+        ];
+      };
     }
 
     (lib.mkIf config.services.pipewire.enable {
-      # inferno blocks on ALSA init until PTP clock is available, so nodes
-      # must not be auto-loaded at boot. Use inferno-start/inferno-stop at the venue.
-      environment.systemPackages = [
-        (pkgs.writeShellScriptBin "inferno-start" ''
-          # pw-cli blocks until the node is active; use timeout so this returns
-          # immediately. PipeWire retains the linger=1 node and keeps retrying
-          # plugin_prepare until the PTP clock (statime) is synchronised.
-          timeout 2 pw-cli create-node adapter '{
-            object.linger=1
-            factory.name=api.alsa.pcm.source
-            node.name=Inferno
-            media.class=Audio/Source
-            api.alsa.path="inferno:RX_CHANNELS=${toString cfg.rxChannels},TX_CHANNELS=${toString cfg.txChannels},BIND_IP=${cfg.interface}"
-            session.suspend-timeout-seconds=0
-            node.pause-on-idle=false
-            node.suspend-on-idle=false
-            node.always-process=true
-            api.alsa.headroom=128
-            api.alsa.pcm.card=999
-          }' || true
-          timeout 2 pw-cli create-node adapter '{
-            object.linger=1
-            factory.name=api.alsa.pcm.sink
-            node.name=Inferno
-            media.class=Audio/Sink
-            api.alsa.path="inferno:RX_CHANNELS=${toString cfg.rxChannels},TX_CHANNELS=${toString cfg.txChannels},BIND_IP=${cfg.interface}"
-            session.suspend-timeout-seconds=0
-            node.pause-on-idle=false
-            node.suspend-on-idle=false
-            node.always-process=true
-            api.alsa.headroom=128
-            api.alsa.pcm.card=999
-          }' || true
-          echo "Inferno nodes created. PipeWire will activate them once PTP clock is ready."
-        '')
-        (pkgs.writeShellScriptBin "inferno-stop" ''
-          pw-cli list-objects \
-            | awk '/id [0-9]+, type PipeWire:Interface:Node/{id=$2; sub(/,$/,"",id)} /node\.name = "Inferno"/{print id}' \
-            | xargs -r -I{} pw-cli destroy {}
-        '')
-      ];
+      environment.systemPackages = [inferno-start inferno-stop];
 
-      systemd.user.services.pipewire.serviceConfig.SystemCallFilter = lib.mkForce "@default @aio @io-event @network @process @file-system @basic-io @signal @timer @clock";
+      services.pipewire.extraConfig.pipewire."90-inferno"."context.properties" = {
+        "default.clock.rate" = cfg.sampleRate;
+        "default.clock.allowed-rates" = [cfg.sampleRate];
+        "default.clock.quantum" = cfg.quantum;
+        # force-quantum alone is not honoured; min = max is.
+        "default.clock.min-quantum" = cfg.quantum;
+        "default.clock.max-quantum" = cfg.quantum;
+      };
+
+      systemd.user.services = {
+        pipewire.serviceConfig.SystemCallFilter = lib.mkForce "@default @aio @io-event @network @process @file-system @basic-io @signal @timer @clock";
+
+        inferno = lib.mkIf cfg.autostart.enable {
+          description = "Inferno Dante Out/In PipeWire nodes";
+          wantedBy = ["pipewire.service" "default.target"];
+          after = ["pipewire.service" "wireplumber.service"];
+          partOf = ["pipewire.service"];
+          unitConfig.ConditionUser = cfg.autostart.user;
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            # waits for the interface's IPv4 address
+            TimeoutStartSec = "10min";
+            ExecStart = lib.getExe inferno-start;
+          };
+        };
+      };
     })
   ]);
 }
