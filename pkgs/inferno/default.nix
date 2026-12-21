@@ -19,6 +19,18 @@ pkgs.rustPlatform.buildRustPackage {
 
   doCheck = false;
 
+  # Upstream runs its flow threads at SCHED_FIFO 81 (TX) and 80 (RX), above
+  # threaded IRQ handlers (50, e.g. with threadirqs/musnix). A busy flow thread
+  # then starves disk and network interrupts and the machine hangs until a
+  # watchdog fires. Keep them below the IRQ threads. Inferno ignores a failed
+  # priority request, so a lower RLIMIT_RTPRIO is safe too.
+  postPatch = ''
+    substituteInPlace inferno_aoip/src/device_server/flows_tx.rs \
+      --replace-fail "set_current_thread_realtime(81)" "set_current_thread_realtime(44)"
+    substituteInPlace inferno_aoip/src/device_server/flows_rx.rs \
+      --replace-fail "set_current_thread_realtime(80)" "set_current_thread_realtime(43)"
+  '';
+
   installPhase = ''
     runHook preInstall
     releaseDir=$(find target -mindepth 2 -maxdepth 3 -name release -type d | head -1)

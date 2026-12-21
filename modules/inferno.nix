@@ -156,6 +156,15 @@ in {
       '';
     };
 
+    maxRealtimePriority = mkOption {
+      type = types.ints.between 1 99;
+      default = 45;
+      description = ''
+        RLIMIT_RTPRIO of the PipeWire user service hosting Inferno. Below 50,
+        the priority of threaded IRQ handlers, so audio cannot starve them.
+      '';
+    };
+
     stereoOutputs = mkEnableOption ''
       stereo outputs "Dante 1/2", "Dante 3/4", ... (one per pair of transmit
       channels) so apps can be sent to a specific pair. "Dante 1/2" becomes
@@ -317,7 +326,13 @@ in {
         };
 
       systemd.user.services = {
-        pipewire.serviceConfig.SystemCallFilter = lib.mkForce "@default @aio @io-event @network @process @file-system @basic-io @signal @timer @clock";
+        pipewire.serviceConfig = {
+          SystemCallFilter = lib.mkForce "@default @aio @io-event @network @process @file-system @basic-io @signal @timer @clock";
+          # Keep PipeWire's realtime threads (and Inferno inside it) below
+          # threaded IRQ handlers (priority 50) so a busy audio thread cannot
+          # starve disk/network interrupts and hang the machine.
+          LimitRTPRIO = cfg.maxRealtimePriority;
+        };
 
         inferno = lib.mkIf cfg.autostart.enable {
           description = "Inferno Dante Out/In PipeWire nodes";
