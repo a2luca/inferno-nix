@@ -11,6 +11,9 @@
   # "inferno:NAME=...,BIND_IP=..." string, so nodes refer to this name.
   pcmName = "inferno_device";
 
+  # statime writes its PTP state (JSON) to whoever connects to this socket.
+  observationPath = "/run/statime-inferno/observation";
+
   # Neutral channel labels: with surround labels (FL FR RL RR) PipeWire
   # upmixes stereo streams onto channels 3/4 as well.
   positions = channels: map (i: "AUX${toString i}") (lib.range 0 (channels - 1));
@@ -70,7 +73,7 @@
 
   inferno-start = pkgs.writeShellApplication {
     name = "inferno-start";
-    runtimeInputs = [config.services.pipewire.package pkgs.coreutils pkgs.gnugrep pkgs.iproute2];
+    runtimeInputs = [config.services.pipewire.package pkgs.coreutils pkgs.gnugrep pkgs.iproute2 pkgs.socat pkgs.jq];
     text = ''
       if pw-cli ls Node | grep -q 'node.name = "inferno-out"'; then
         echo "Inferno nodes already exist."
@@ -81,6 +84,27 @@
       until ip -4 -o addr show dev ${lib.escapeShellArg cfg.interface} | grep -q inet; do
         sleep 1
       done
+      # Inferno's transmitter dies for good (Dante Out stalls, every stream
+      # into it times out) when a Dante flow is requested before the PTP
+      # clock is valid. Create the nodes only once statime has held a
+      # settled port state (Slave, or Master when nobody else is) for a few
+      # seconds, so the device is not announced before its clock is ready.
+      stable=0
+      for _ in $(seq ${toString cfg.ptpLockTimeout}); do
+        state=$(socat -u UNIX-CONNECT:${observationPath} - 2>/dev/null \
+          | jq -r '.instance.port_ds[0].port_state' 2>/dev/null || true)
+        case "$state" in
+          Slave | Master) stable=$((stable + 1)) ;;
+          *) stable=0 ;;
+        esac
+        [ "$stable" -ge 3 ] && break
+        sleep 1
+      done
+      if [ "$stable" -ge 3 ]; then
+        echo "PTP port is $state."
+      else
+        echo "PTP not settled after ${toString cfg.ptpLockTimeout}s (state: ''${state:-unknown}); creating nodes anyway." >&2
+      fi
       # pw-cli blocks until the node is active; the lingering node stays and
       # PipeWire keeps retrying until statime has a PTP lock.
       timeout 2 pw-cli create-node adapter '${node {
@@ -193,6 +217,15 @@ in {
     package = mkPackageOption pkgs "inferno" {};
 
     statimedPackage = mkPackageOption pkgs "statime-inferno" {};
+
+    ptpLockTimeout = mkOption {
+      type = types.ints.positive;
+      default = 120;
+      description = ''
+        Seconds inferno-start waits for statime to settle into a PTP port
+        state (Slave or Master) before creating the nodes regardless.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
@@ -208,6 +241,9 @@ in {
             virtual-system-clock = true
             virtual-system-clock-base = "tai"
             usrvclock-export = true
+
+            [observability]
+            observation-path = "${observationPath}"
 
             [[port]]
             interface = "${cfg.interface}"
@@ -272,6 +308,8 @@ in {
         wantedBy = ["multi-user.target"];
         serviceConfig = {
           Type = "simple";
+          # holds the observation socket (0666, readable by inferno-start)
+          RuntimeDirectory = "statime-inferno";
           ExecStart = "${cfg.statimedPackage}/bin/statime -c /etc/statime-inferno/inferno-ptpv1.toml";
           Restart = "on-failure";
           RestartSec = 5;
