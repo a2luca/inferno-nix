@@ -342,6 +342,7 @@ in {
           4455
           8700
           4400
+          4440 # ARC: device control (names, channels, subscriptions)
           8800 # Dante/Inferno discovery and control
           319
           320 # PTP event and general messages (IEEE 1588)
