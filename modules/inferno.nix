@@ -69,6 +69,7 @@
       node.always-process=true
       api.alsa.headroom=128
       api.alsa.pcm.card=999
+      priority.driver=${toString cfg.driverPriority}
     }'';
 
   inferno-start = pkgs.writeShellApplication {
@@ -186,6 +187,17 @@ in {
       description = ''
         RLIMIT_RTPRIO of the PipeWire user service hosting Inferno. Below 50,
         the priority of threaded IRQ handlers, so audio cannot starve them.
+      '';
+    };
+
+    driverPriority = mkOption {
+      type = types.ints.unsigned;
+      default = 30000;
+      description = ''
+        priority.driver of the Dante nodes. Higher than any ALSA card
+        (WirePlumber gives those up to ~2000), so when a local card is linked
+        to Inferno the PTP-locked Dante clock drives the graph and the card
+        follows with adaptive resampling, not the other way round.
       '';
     };
 
